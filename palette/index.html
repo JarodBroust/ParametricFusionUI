@@ -1,0 +1,395 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<title>Paramètres live</title>
+<style>
+  :root {
+    --bg: #f3f3f3; --card: #ffffff; --fg: #1f1f1f; --muted: #767676;
+    --line: #dcdcdc; --accent: #0696d7; --err: #d23f31; --track: #d6d6d6;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg: #2a2a2a; --card: #343434; --fg: #e8e8e8; --muted: #9a9a9a;
+            --line: #464646; --track: #555; }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 12px/1.4 "Segoe UI", -apple-system, Arial, sans-serif;
+         background: var(--bg); color: var(--fg); user-select: none; }
+  header { position: sticky; top: 0; z-index: 2; display: flex; align-items: center; gap: 8px;
+           padding: 8px 10px; background: var(--bg); border-bottom: 1px solid var(--line); }
+  header .doc { flex: 1; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  header label { display: flex; align-items: center; gap: 4px; color: var(--muted); cursor: pointer; }
+  button { font: inherit; color: var(--fg); background: transparent; border: 1px solid var(--line);
+           border-radius: 4px; padding: 2px 8px; cursor: pointer; }
+  button:hover { border-color: var(--accent); }
+  button.icon { border: none; padding: 2px 5px; color: var(--muted); }
+  button.icon:hover { color: var(--accent); }
+  #list { padding: 8px; display: flex; flex-direction: column; gap: 8px; }
+  .row { background: var(--card); border: 1px solid var(--line); border-radius: 6px; padding: 8px 10px; }
+  .row.error { border-color: var(--err); }
+  .row.busy .val { border-color: var(--accent); }
+  .top { display: flex; align-items: center; gap: 6px; }
+  .name { font-weight: 600; flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .name .fav { color: #e8a317; margin-left: 3px; }
+  .val { width: 84px; text-align: right; font: inherit; color: var(--fg); background: var(--bg);
+         border: 1px solid var(--line); border-radius: 4px; padding: 2px 6px; user-select: text; }
+  .val:focus { outline: none; border-color: var(--accent); }
+  .unit { color: var(--muted); min-width: 22px; }
+  .comment { color: var(--muted); margin-top: 2px; }
+  .slider { display: flex; align-items: center; gap: 6px; margin-top: 6px; color: var(--muted); font-size: 11px; }
+  .slider span { min-width: 30px; }
+  .slider span:last-child { text-align: right; }
+  input[type=range] { flex: 1; accent-color: var(--accent); cursor: pointer; }
+  input[type=range]:disabled { cursor: not-allowed; opacity: .4; }
+  .driven { margin-top: 6px; color: var(--muted); display: flex; gap: 6px; align-items: center; }
+  .driven code { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .settings { display: none; margin-top: 8px; padding-top: 8px; border-top: 1px dashed var(--line);
+              gap: 6px; flex-wrap: wrap; align-items: end; }
+  .row.open .settings { display: flex; }
+  .settings label { display: flex; flex-direction: column; color: var(--muted); font-size: 11px; }
+  .settings input { width: 64px; }
+  .msg { color: var(--err); margin-top: 4px; font-size: 11px; white-space: pre-wrap; user-select: text; }
+  #addBtn { font-size: 15px; font-weight: 600; line-height: 1; padding: 1px 7px; }
+  button.danger { color: #fff; background: var(--err); border-color: var(--err); font-size: 11px; padding: 1px 6px; }
+  button.danger:hover { border-color: var(--err); filter: brightness(1.1); }
+  .row.flash { border-color: var(--accent); }
+  .empty { padding: 24px 16px; text-align: center; color: var(--muted); }
+</style>
+</head>
+<body>
+<header>
+  <div class="doc" id="doc">Paramètres live</div>
+  <label title="N'afficher que les paramètres marqués comme favoris dans Fusion">
+    <input type="checkbox" id="favOnly"> Favoris
+  </label>
+  <button class="icon" id="refresh" title="Recharger les paramètres">⟳</button>
+  <button id="addBtn" title="Nouveau paramètre utilisateur (même fenêtre que la commande Nouveau paramètre)">+</button>
+</header>
+<div id="list"><div class="empty">Chargement…</div></div>
+
+<script>
+(function () {
+  'use strict';
+
+  var params = [];            // état reçu de Fusion
+  var rows = {};              // name -> éléments DOM
+  var overrides = {};         // paramètres pilotés par formule que l'utilisateur a "détachés"
+  var dragging = null;        // nom du paramètre dont le slider est en cours de déplacement
+  var pending = {}, inflight = {};
+  var favOnly = false;
+  var tabGuardUntil = 0;      // voir la garde de tabulation plus bas
+  var defaultUnit = 'mm';
+  try { favOnly = localStorage.getItem('pfui.favOnly') === '1'; } catch (e) {}
+
+  var $ = function (id) { return document.getElementById(id); };
+
+  // ------------------------------------------------------------------ communication avec Fusion
+  function send(action, payload) {
+    try {
+      var r = adsk.fusionSendData(action, JSON.stringify(payload || {}));
+      return Promise.resolve(r).then(function (txt) {
+        try { return JSON.parse(txt); } catch (e) { return null; }
+      });
+    } catch (e) { return Promise.reject(e); }
+  }
+
+  window.fusionJavaScriptHandler = {
+    handle: function (action, data) {
+      try {
+        if (action === 'params') receive(JSON.parse(data));
+      } catch (e) { console.log(e); }
+      return 'OK';
+    }
+  };
+
+  // Envoi "au fil de l'eau" : une seule requête en vol par paramètre, la dernière valeur gagne.
+  function pushValue(name, value) {
+    pending[name] = value;
+    if (!inflight[name]) pump(name);
+  }
+  function pump(name) {
+    if (!(name in pending)) return;
+    var v = pending[name]; delete pending[name];
+    inflight[name] = true;
+    var r = rows[name]; if (r) r.root.classList.add('busy');
+    send('set', { name: name, value: v }).then(function (res) {
+      if (!res) return;
+      if (!res.ok) return showError(name, res.error);
+      showError(name, null);
+      var i = indexOf(name);
+      if (i >= 0) { params[i] = res.param; if (!(name in pending)) sync(params[i]); }
+    }).catch(function (e) { showError(name, String(e)); })
+      .then(function () {
+        inflight[name] = false;
+        if (r) r.root.classList.remove('busy');
+        if (name in pending) pump(name);
+      });
+  }
+
+  function refresh() { send('refresh', { favOnly: favOnly }).then(function (res) { if (res) receive(res); }); }
+
+  // ------------------------------------------------------------------ helpers numériques
+  function niceStep(range) {
+    if (!(range > 0)) return 1;
+    var raw = range / 200, p = Math.pow(10, Math.floor(Math.log10(raw))), m = raw / p;
+    return (m < 2 ? 1 : m < 5 ? 2 : 5) * p;
+  }
+  function decimals(step) { return Math.min(6, Math.max(0, -Math.floor(Math.log10(step) + 1e-9))); }
+  function round(v, step) { var d = decimals(step); return Number((Math.round(v / step) * step).toFixed(d)); }
+  function parseNum(s) { s = String(s).trim().replace(',', '.'); return s === '' ? NaN : Number(s); }
+  function fmt(v, step) { return Number(v.toFixed(decimals(step))).toString().replace('.', ','); }
+
+  function range(p) {
+    var c = p.cfg;
+    if (!c) {
+      var v = p.value, min, max;
+      if (v > 0) { min = 0; max = v * 2; }
+      else if (v < 0) { min = v * 2; max = -v; }
+      else { min = 0; max = p.unit ? 100 : 10; }
+      c = { min: min, max: max, step: niceStep(max - min) };
+    }
+    // si la valeur actuelle sort de la plage, on l'élargit (affichage seulement)
+    return { min: Math.min(c.min, p.value), max: Math.max(c.max, p.value), step: c.step || niceStep(c.max - c.min) };
+  }
+
+  function indexOf(name) {
+    for (var i = 0; i < params.length; i++) if (params[i].name === name) return i;
+    return -1;
+  }
+
+  // ------------------------------------------------------------------ rendu
+  function receive(res) {
+    $('doc').textContent = res.document || 'Paramètres live';
+    if (res.defaultUnit) defaultUnit = res.defaultUnit;
+    params = res.params || [];
+    var visible = params.filter(function (p) { return !favOnly || p.favorite; });
+    var sameSet = visible.length === Object.keys(rows).length &&
+                  visible.every(function (p) { return rows[p.name]; });
+    if (sameSet && visible.length) { visible.forEach(sync); }
+    else render(visible, res.message);
+    if (res.created) flash(res.created);
+  }
+
+  function flash(name) {
+    var r = rows[name]; if (!r) return;
+    r.root.scrollIntoView({ block: 'nearest' });
+    r.root.classList.add('flash');
+    setTimeout(function () { r.root.classList.remove('flash'); }, 1200);
+  }
+
+  function render(list, message) {
+    var box = $('list'); box.innerHTML = ''; rows = {};
+    if (!list.length) {
+      var e = document.createElement('div'); e.className = 'empty';
+      e.textContent = message || (favOnly
+        ? 'Aucun paramètre favori. Mets une étoile sur un paramètre dans Modifier les paramètres, ou décoche « Favoris ».'
+        : 'Aucun paramètre utilisateur. Clique sur + pour en créer un (ex. x = 50 mm), puis tape son nom dans tes cotes.');
+      box.appendChild(e); return;
+    }
+    list.forEach(function (p) { box.appendChild(buildRow(p)); sync(p); });
+  }
+
+  function el(tag, cls, text) {
+    var e = document.createElement(tag);
+    if (cls) e.className = cls;
+    if (text != null) e.textContent = text;
+    return e;
+  }
+
+  function buildRow(p) {
+    var r = { root: el('div', 'row') };
+    var top = el('div', 'top');
+    r.name = el('div', 'name'); r.name.title = p.name;
+    r.val = el('input', 'val'); r.val.type = 'text'; r.val.setAttribute('inputmode', 'decimal');
+    r.unit = el('span', 'unit');
+    var gear = el('button', 'icon', '⚙'); gear.title = 'Plage du slider';
+    var edit = el('button', 'icon', '✎'); edit.title = 'Modifier le nom, l\'unité, la valeur ou le commentaire';
+    var del = el('button', 'icon', '🗑'); del.title = 'Supprimer ce paramètre';
+    top.appendChild(r.name); top.appendChild(r.val); top.appendChild(r.unit);
+    top.appendChild(edit); top.appendChild(gear); top.appendChild(del);
+    r.root.appendChild(top);
+
+    r.comment = el('div', 'comment'); r.root.appendChild(r.comment);
+
+    var sl = el('div', 'slider');
+    r.min = el('span'); r.range = el('input'); r.range.type = 'range'; r.max = el('span');
+    sl.appendChild(r.min); sl.appendChild(r.range); sl.appendChild(r.max);
+    r.root.appendChild(sl);
+
+    r.driven = el('div', 'driven');
+    r.expr = el('code');
+    var detach = el('button', null, 'Remplacer par une valeur');
+    detach.title = 'Le paramètre est piloté par une formule. Le slider écrasera la formule par une valeur fixe.';
+    r.driven.appendChild(el('span', null, '='));
+    r.driven.appendChild(r.expr); r.driven.appendChild(detach);
+    r.root.appendChild(r.driven);
+
+    r.settings = el('div', 'settings');
+    r.sMin = field(r.settings, 'Min'); r.sMax = field(r.settings, 'Max'); r.sStep = field(r.settings, 'Pas');
+    var save = el('button', null, 'Enregistrer'), reset = el('button', null, 'Auto');
+    reset.title = 'Revenir à la plage automatique';
+    r.settings.appendChild(save); r.settings.appendChild(reset);
+    r.root.appendChild(r.settings);
+
+    r.msg = el('div', 'msg'); r.root.appendChild(r.msg);
+    rows[p.name] = r;
+    var name = p.name;
+    var cur = function () { return params[indexOf(name)]; };
+
+    // slider : mise à jour continue pendant le glissement
+    r.range.addEventListener('pointerdown', function () { dragging = name; });
+    r.range.addEventListener('input', function () {
+      var v = Number(r.range.value), rg = range(cur());
+      r.val.value = fmt(v, rg.step);
+      pushValue(name, v);
+    });
+    r.range.addEventListener('wheel', function (e) {
+      if (r.range.disabled) return;
+      e.preventDefault();
+      var rg = range(cur()), v = round(Number(r.range.value) + (e.deltaY < 0 ? rg.step : -rg.step), rg.step);
+      v = Math.max(rg.min, Math.min(rg.max, v));
+      r.range.value = v; r.val.value = fmt(v, rg.step); pushValue(name, v);
+    }, { passive: false });
+
+    // champ de valeur : validé par Entrée / perte de focus, flèches haut/bas = ± pas
+    function commitField() {
+      var v = parseNum(r.val.value);
+      if (isNaN(v)) { sync(cur()); return; }
+      pushValue(name, v);
+    }
+    r.val.addEventListener('change', commitField);
+    r.val.addEventListener('keydown', function (e) {
+      if (e.key === 'Enter') { r.val.blur(); }
+      else if (e.key === 'Escape') { sync(cur()); r.val.blur(); }
+      else if (e.key === 'ArrowUp' || e.key === 'ArrowDown') {
+        e.preventDefault();
+        var rg = range(cur()), step = rg.step * (e.shiftKey ? 10 : 1);
+        var v = parseNum(r.val.value); if (isNaN(v)) v = cur().value;
+        v = round(v + (e.key === 'ArrowUp' ? step : -step), rg.step);
+        r.val.value = fmt(v, rg.step); pushValue(name, v);
+      }
+    });
+
+    detach.addEventListener('click', function () { overrides[name] = true; sync(cur()); });
+    gear.addEventListener('click', function () { r.root.classList.toggle('open'); });
+
+    // modification : même boîte de commande Fusion que la création, préremplie
+    function openEdit() {
+      edit.blur();
+      tabGuardUntil = Date.now() + 2500;
+      send('editParam', { name: name });
+    }
+    edit.addEventListener('click', openEdit);
+    r.name.addEventListener('dblclick', openEdit);
+    r.name.title = name + ' (double-clic pour modifier)';
+
+    // suppression en deux clics : 🗑 -> « Supprimer ? » (3 s pour confirmer)
+    var armed = null;
+    function disarm() {
+      clearTimeout(armed); armed = null;
+      del.textContent = '🗑'; del.className = 'icon'; del.title = 'Supprimer ce paramètre';
+    }
+    del.addEventListener('click', function () {
+      if (!armed) {
+        del.textContent = 'Supprimer ?'; del.className = 'danger'; del.title = 'Cliquer à nouveau pour confirmer';
+        armed = setTimeout(disarm, 3000);
+        return;
+      }
+      disarm();
+      send('delete', { name: name }).then(function (res) {
+        if (!res || !res.ok) return showError(name, (res && res.error) || 'Échec de la suppression.');
+        delete overrides[name];
+        receive(res);
+      }).catch(function (e) { showError(name, String(e)); });
+    });
+
+    save.addEventListener('click', function () {
+      var mn = parseNum(r.sMin.value), mx = parseNum(r.sMax.value), st = parseNum(r.sStep.value);
+      if (isNaN(mn) || isNaN(mx) || !(mx > mn)) return showError(name, 'Min doit être inférieur à Max.');
+      if (isNaN(st) || st <= 0) st = niceStep(mx - mn);
+      send('saveCfg', { name: name, min: mn, max: mx, step: st }).then(function (res) {
+        if (!res || !res.ok) return showError(name, res && res.error);
+        cur().cfg = res.cfg; showError(name, null); sync(cur()); r.root.classList.remove('open');
+      });
+    });
+    reset.addEventListener('click', function () {
+      send('saveCfg', { name: name, reset: true }).then(function (res) {
+        if (!res || !res.ok) return showError(name, res && res.error);
+        cur().cfg = null; sync(cur()); r.root.classList.remove('open');
+      });
+    });
+    return r.root;
+  }
+
+  function field(parent, label) {
+    var l = el('label', null, label), i = el('input', 'val');
+    i.type = 'text'; i.setAttribute('inputmode', 'decimal');
+    l.appendChild(i); parent.appendChild(l); return i;
+  }
+
+  // met à jour une ligne existante sans la reconstruire (ne touche pas ce que l'utilisateur manipule)
+  function sync(p) {
+    var r = rows[p.name]; if (!r) return;
+    var rg = range(p), locked = p.driven && !overrides[p.name];
+    r.name.textContent = p.name;
+    if (p.favorite) r.name.appendChild(el('span', 'fav', '★'));
+    r.unit.textContent = p.unit || '';
+    r.comment.textContent = p.comment || ''; r.comment.style.display = p.comment ? '' : 'none';
+    r.range.min = rg.min; r.range.max = rg.max; r.range.step = rg.step;
+    r.min.textContent = fmt(rg.min, rg.step); r.max.textContent = fmt(rg.max, rg.step);
+    if (dragging !== p.name) r.range.value = p.value;
+    if (document.activeElement !== r.val) r.val.value = fmt(p.value, rg.step);
+    r.range.disabled = locked; r.val.disabled = locked;
+    r.driven.style.display = p.driven ? 'flex' : 'none';
+    r.driven.lastChild.style.display = locked ? '' : 'none';
+    r.expr.textContent = p.expression; r.expr.title = p.expression;
+    if (!r.root.classList.contains('open') || !r.sMin.value) {
+      var c = p.cfg || rg;
+      r.sMin.value = fmt(c.min, rg.step); r.sMax.value = fmt(c.max, rg.step);
+      r.sStep.value = String(c.step).replace('.', ',');
+    }
+  }
+
+  function showError(name, msg) {
+    var r = rows[name]; if (!r) return;
+    r.root.classList.toggle('error', !!msg);
+    r.msg.textContent = msg || '';
+  }
+
+  // ------------------------------------------------------------------ démarrage
+  $('favOnly').checked = favOnly;
+  $('favOnly').addEventListener('change', function () {
+    favOnly = this.checked;
+    try { localStorage.setItem('pfui.favOnly', favOnly ? '1' : '0'); } catch (e) {}
+    rows = {}; refresh();
+  });
+  $('refresh').addEventListener('click', refresh);
+  window.addEventListener('pointerup', function () { dragging = null; });
+
+  // ------------------------------------------------------------------ création d'un paramètre
+  // Le + ouvre la boîte de commande Fusion « Nouveau paramètre » (la même que le raccourci).
+  $('addBtn').addEventListener('click', function () {
+    this.blur();
+    tabGuardUntil = Date.now() + 2500;
+    send('newParam', {});
+  });
+  // La tabulation simulée par l'add-in pour placer le curseur dans la boîte de commande ne doit
+  // pas déplacer le focus entre les champs du panneau si celui-ci l'a encore.
+  document.addEventListener('keydown', function (e) {
+    if (e.key === 'Tab' && Date.now() < tabGuardUntil) { e.preventDefault(); tabGuardUntil = 0; }
+  }, true);
+
+  // l'objet adsk est injecté par Fusion un peu après le chargement de la page
+  (function waitForFusion(tries) {
+    if (window.adsk && adsk.fusionSendData) {
+      send('ready', { favOnly: favOnly }).then(function (res) { if (res) receive(res); });
+    } else if (tries < 100) {
+      setTimeout(function () { waitForFusion(tries + 1); }, 100);
+    } else {
+      $('list').innerHTML = '<div class="empty">Ce panneau doit être ouvert depuis Fusion.</div>';
+    }
+  })(0);
+})();
+</script>
+</body>
+</html>
